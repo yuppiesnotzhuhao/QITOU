@@ -27,6 +27,7 @@ class CarPlusBridgeService : Service() {
     private var receiver: CarLifeReceiver? = null
     private var motoLink: MotoLink? = null
     private var ninebotOutput: NinebotOutput? = null
+    private var yunmoOutput: YunmoOutput? = null
     private var audioPlayer: MotoAudioPlayer? = null
     private var bluetoothKeeper: BluetoothA2dpKeeper? = null
     private var hostedProvisioner: EcBtpProvisioner? = null
@@ -187,6 +188,7 @@ class CarPlusBridgeService : Service() {
     private fun startBridge() {
         if (stopRequested || MiniState.running) return
         NinebotOutput.closeActive()
+        YunmoOutput.closeActive()
         MiniState.running = true
         MiniState.serviceActive = true
         MiniState.resetVideoCodecs()
@@ -257,6 +259,10 @@ class CarPlusBridgeService : Service() {
                             if (ninebotOutput?.isRunning != true) {
                                 startNinebotOutput(pipe, instrumentProfile)
                             }
+                        InstrumentTransport.YUNMO_TCP ->
+                            if (yunmoOutput?.isRunning != true) {
+                                startYunmoOutput(pipe, instrumentProfile)
+                            }
                         InstrumentTransport.EASYCONN_PXC, null -> {
                             runCatching { motoLink?.stop() }
                             motoLink = MotoLink(
@@ -310,6 +316,10 @@ class CarPlusBridgeService : Service() {
                         "车机输出预览 · ${MiniState.outputWidth}×${MiniState.outputHeight}",
                         "本地诊断",
                     )
+                } else if (instrumentProfile?.transport == InstrumentTransport.YUNMO_TCP) {
+                    MiniState.update("Yunmo 协议投屏 · 正在协商车机画布")
+                    MiniState.setCar("手机车联画面已接收 · Yunmo 投送中", Stage.OK)
+                    updateNotification("Yunmo 投屏 · ${instrumentProfile.label}", "投屏中")
                 } else if (instrumentProfile?.ninebotModel != null) {
                     MiniState.update(
                         "Ninebot 投送 · ${instrumentProfile.width}×" +
@@ -344,6 +354,11 @@ class CarPlusBridgeService : Service() {
         // finish its handshake lets the official navigation app acquire them in the meantime.
         if (instrumentProfile?.transport == InstrumentTransport.NINEBOT_JPEG_RTP) {
             startNinebotOutput(pipe, instrumentProfile)
+        }
+        // Yunmo needs the dash's negotiated canvas before the encoder is configured, so open
+        // the :8200 session as soon as the vehicle route is ready instead of waiting for CarLife.
+        if (instrumentProfile?.transport == InstrumentTransport.YUNMO_TCP) {
+            startYunmoOutput(pipe, instrumentProfile)
         }
         receiver = CarPlusVideoReceiver(
             context = applicationContext,
@@ -402,6 +417,28 @@ class CarPlusBridgeService : Service() {
             MiniState.setPxc("Ninebot RTP 启动失败", Stage.ERROR)
             MiniState.update("Ninebot RTP 启动失败")
         }
+    }
+    private fun startYunmoOutput(
+        pipe: MiniVideoPipeline,
+        profile: InstrumentProjectionProfile,
+    ) {
+        YunmoOutput.closeActive()
+        val route = resolveProjectionRoute()
+        if (route == null) {
+            MiniState.update("Yunmo 投屏等待 Wi-Fi 路由")
+            MiniState.setPxc("Yunmo 协议 · 等待 Wi-Fi 路由", Stage.WAIT)
+            return
+        }
+        runCatching { yunmoOutput?.stop() }
+        yunmoOutput = YunmoOutput(
+            profile = profile,
+            pipeline = pipe,
+            route = route,
+            log = MiniState::log,
+            routeProvider = ::resolveProjectionRoute,
+        ).also { it.start() }
+        MiniState.setCar("Yunmo 协议投屏已启动", Stage.OK)
+        MiniState.update("Yunmo 协议 · 等待车机协商画布")
     }
 
     private fun resolveProjectionRoute(): MotoP2p.Route? {
@@ -540,6 +577,12 @@ class CarPlusBridgeService : Service() {
         }
         ninebotOutput = null
         NinebotOutput.closeActive()
+        try {            
+            yunmoOutput?.stop()
+        } catch (_: Exception) {
+        }
+        yunmoOutput = null
+        YunmoOutput.closeActive()
         try {
             audioPlayer?.stop()
         } catch (_: Exception) {

@@ -26,6 +26,7 @@ enum class InstrumentTransport {
     NINEBOT_RTP,
     NINEBOT_KCP,
     NINEBOT_JPEG_RTP,
+    YUNMO_TCP,
 }
 
 enum class InstrumentSelection(
@@ -33,11 +34,11 @@ enum class InstrumentSelection(
     val label: String,
 ) {
     GENERIC_PXC("generic_pxc", "通用 PXC"),
-    KOVE_450RR_EC("kove_450rr_ec", "凯越 450RR（亿联仪表）"),
+    KOVE_450RR_EC("kove_450rr_ec", "凯越 450RR（亿联仪表）"),    
+    YUNMO_TCP("yunmo_tcp", "Yunmo 协议投屏"),
     NINEBOT_FIVE("ninebot_five", "九号 5 寸"),
     NINEBOT_SEVEN("ninebot_seven", "九号 7 寸"),
     NINEBOT_FOUR_THREE("ninebot_four_three", "九号 4.3 寸");
-
     companion object {
         fun fromStorage(value: String?): InstrumentSelection =
             entries.firstOrNull { it.storageValue == value } ?: GENERIC_PXC
@@ -77,7 +78,9 @@ data class InstrumentProjectionProfile(
     val label: String,
     val ninebotModel: NinebotDisplayModel? = null,
     val easyConnIdentity: EasyConnIdentityProfile? = null,
-    val announcesMirrorState: Boolean = false,
+    val announcesMirrorState: Boolean = false,    
+    val yunmoJpeg: Boolean = false,
+    val yunmoMapNav: Boolean = false,
 )
 
 object InstrumentProjectionProfiles {
@@ -97,6 +100,17 @@ object InstrumentProjectionProfiles {
         label = "凯越 450RR · 车机互联",
         easyConnIdentity = EasyConnIdentityProfiles.easyConn,
         announcesMirrorState = true,
+    )
+    val yunmoTcp = InstrumentProjectionProfile(
+        transport = InstrumentTransport.YUNMO_TCP,
+        // Only a fallback: the dash reports its real canvas over :8200 before capture starts.
+        // KOVE 625X (KY_ADV_…) reports 640x480 and paints JPEG stills, never H.264 frames.
+        width = 640,
+        height = 480,
+        fps = 10,
+        label = "Yunmo 协议 · JPEG 静帧",
+        yunmoJpeg = true,
+        yunmoMapNav = true,
     )
     val ninebotFiveInch = InstrumentProjectionProfile(
         transport = InstrumentTransport.NINEBOT_RTP,
@@ -132,6 +146,7 @@ object InstrumentProjectionProfiles {
     fun forSelection(selection: InstrumentSelection): InstrumentProjectionProfile = when (selection) {
         InstrumentSelection.GENERIC_PXC -> easyConnPxc
         InstrumentSelection.KOVE_450RR_EC -> kove450rrEc
+        InstrumentSelection.YUNMO_TCP -> yunmoTcp
         InstrumentSelection.NINEBOT_FIVE -> ninebotFiveInch
         InstrumentSelection.NINEBOT_SEVEN -> ninebotSevenInch
         InstrumentSelection.NINEBOT_FOUR_THREE -> ninebotFourThreeInch
