@@ -28,12 +28,14 @@ import kotlin.math.abs
 class ControlActivity : Activity() {
     private lateinit var preview: TextureView
     private lateinit var fps: TextView
+    private var resumed = false
     private var attached = false
     private var attachedWidth = 0
     private var attachedHeight = 0
     private var previewSurface: Surface? = null
     private var lastX = 0
     private var lastY = 0
+    private var touchStarted = false
     private var edgeSwipeTracking = false
     private var edgeSwipeDirection = 0
     private var edgeSwipeStartX = 0f
@@ -50,7 +52,7 @@ class ControlActivity : Activity() {
                 )
             }
         }
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        updatePreviewOrientation()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
@@ -153,6 +155,7 @@ class ControlActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         attach()
         hideSystemUi()
         MiniState.listener = { runOnUiThread(::renderFps) }
@@ -160,6 +163,9 @@ class ControlActivity : Activity() {
     }
 
     override fun onPause() {
+        resumed = false
+        if (touchStarted) MiniRuntime.receiver?.sendTouch(1, lastX, lastY)
+        touchStarted = false
         detach()
         MiniState.listener = null
         super.onPause()
@@ -203,6 +209,7 @@ class ControlActivity : Activity() {
         width: Int = preview.width,
         height: Int = preview.height,
     ) {
+        if (!resumed) return
         val pipe = MiniRuntime.pipeline ?: return
         val texture = preview.surfaceTexture ?: return
         if (width <= 0 || height <= 0) return
@@ -233,7 +240,10 @@ class ControlActivity : Activity() {
 
     private fun onTouch(view: android.view.View, event: MotionEvent): Boolean {
         if (handleLocalCarLifeEdgeBack(view, event)) return true
-        val pointer = if (event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+        if (event.actionMasked != MotionEvent.ACTION_DOWN && !touchStarted) return true
+        val pointer = if (event.actionMasked == MotionEvent.ACTION_POINTER_UP ||
+            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN
+        ) {
             event.actionIndex
         } else {
             event.findPointerIndex(event.getPointerId(0)).coerceAtLeast(0)
@@ -241,6 +251,7 @@ class ControlActivity : Activity() {
         val mapped = mapPoint(event.getX(pointer), event.getY(pointer), view.width, view.height)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> if (mapped != null) {
+                touchStarted = true
                 lastX = mapped.first
                 lastY = mapped.second
                 MiniRuntime.receiver?.sendTouch(0, lastX, lastY)
@@ -278,8 +289,10 @@ class ControlActivity : Activity() {
                     mapped.second,
                 )
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touchStarted = false
                 MiniRuntime.receiver?.sendTouch(1, lastX, lastY)
+            }
         }
         return true
     }
@@ -320,30 +333,21 @@ class ControlActivity : Activity() {
         return false
     }
 
-    private fun mapPoint(x: Float, y: Float, w: Int, h: Int): Pair<Int, Int>? {
-        if (w <= 0 || h <= 0) return null
-        val sourceAspect = MiniState.sourceWidth.toFloat() / MiniState.sourceHeight
-        val viewAspect = w.toFloat() / h
-        val drawW: Float
-        val drawH: Float
-        if (sourceAspect > viewAspect) {
-            drawW = w.toFloat()
-            drawH = drawW / sourceAspect
+    private fun mapPoint(x: Float, y: Float, w: Int, h: Int): Pair<Int, Int>? =
+        mapPhonePreviewPoint(x, y, w, h, MiniState.sourceWidth, MiniState.sourceHeight)
+
+    private fun updatePreviewOrientation() {
+        val orientation = if (isPortraitPreviewSource(MiniState.sourceWidth, MiniState.sourceHeight)) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else {
-            drawH = h.toFloat()
-            drawW = drawH * sourceAspect
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
-        val left = (w - drawW) / 2f
-        val top = (h - drawH) / 2f
-        if (x < left || x >= left + drawW || y < top || y >= top + drawH) return null
-        return (((x - left) * MiniState.sourceWidth / drawW).toInt()
-            .coerceIn(0, MiniState.sourceWidth - 1)) to
-            (((y - top) * MiniState.sourceHeight / drawH).toInt()
-                .coerceIn(0, MiniState.sourceHeight - 1))
+        if (requestedOrientation != orientation) requestedOrientation = orientation
     }
 
     private fun renderFps() {
         if (!::fps.isInitialized) return
+        if (MiniState.running) updatePreviewOrientation()
         fps.text = if (MiniState.framesPerSecond > 0) {
             if (MiniState.localCarLife) {
                 "本地 CarLife · ${MiniState.sourceWidth}×${MiniState.sourceHeight} · " +

@@ -176,12 +176,13 @@ class AaCompositor(private val log: (String) -> Unit) {
             try {
                 bufW = cw; bufH = ch
                 if (::surfaceTexture.isInitialized) surfaceTexture.setDefaultBufferSize(cw, ch)
+                computePreviewRect()
                 if (canvasW > 0 && canvasH > 0) {
                     srcW = cw; srcH = ch
                     computeViewport()
                     log("[COMPOSITOR] capture size → ${cw}x$ch → draw rect=${vpW}x$vpH @($vpX,$vpY)")
-                    if (hasContent) safeDrawFrame("capture resize")
                 }
+                if (hasContent) safeDrawFrame("capture resize")
             } catch (e: Exception) {
                 log("[COMPOSITOR] updateCaptureSize failed: $e")
             }
@@ -416,14 +417,11 @@ class AaCompositor(private val log: (String) -> Unit) {
     private fun computePreviewRect() {
         if (previewW == 0 || previewH == 0 || bufW == 0 || bufH == 0) return
         val srcAspect = (bufW * cropU) / (bufH * cropV)
-        val viewAspect = previewW.toFloat() / previewH
-        if (srcAspect < viewAspect) {           // source narrower → fit height, bars left/right
-            ppH = previewH; ppW = Math.round(previewH * srcAspect)
-        } else {                                // source wider → fit width, bars top/bottom
-            ppW = previewW; ppH = Math.round(previewW / srcAspect)
-        }
-        ppX = (previewW - ppW) / 2
-        ppY = (previewH - ppH) / 2
+        val viewport = phonePreviewViewport(previewW, previewH, srcAspect)
+        ppX = viewport.x
+        ppY = viewport.y
+        ppW = viewport.width
+        ppH = viewport.height
     }
 
     private fun computeBikePreviewRect() {

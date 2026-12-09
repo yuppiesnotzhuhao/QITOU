@@ -78,6 +78,8 @@ class MiniActivity : ComponentActivity() {
     private lateinit var audioRouteHint: TextView
     private lateinit var audioSinkSummary: TextView
     private lateinit var preview: TextureView
+    private lateinit var projectionPreviewFrame: FrameLayout
+    private lateinit var projectionScroll: ScrollView
     private var previewSurface: Surface? = null
     private lateinit var previewHint: TextView
     private lateinit var localPreviewCard: LinearLayout
@@ -139,6 +141,7 @@ class MiniActivity : ComponentActivity() {
     private var attached = false
     private var lastX = 0
     private var lastY = 0
+    private var previewTouchStarted = false
     private var autoConnectAttempted = false
     private var permissionPurpose = PermissionPurpose.START_BRIDGE
     private val permissionLauncher = registerForActivityResult(
@@ -466,6 +469,7 @@ class MiniActivity : ComponentActivity() {
 
     private fun buildProjectionPage(): View {
         val (scroll, root) = pageRoot()
+        projectionScroll = scroll
         val hero = card()
         hero.addView(sectionLabel("连接状态"))
         status = TextView(this).apply {
@@ -593,6 +597,7 @@ class MiniActivity : ComponentActivity() {
             )
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
+        projectionPreviewFrame = previewFrame
         preview = TextureView(this).apply {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(
@@ -647,6 +652,11 @@ class MiniActivity : ComponentActivity() {
             previewFrame,
             linearParams(height = responsivePreviewHeight(200), bottom = 10),
         )
+        scroll.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                updateProjectionPreviewHeight()
+            }
+        }
         fullscreenButton = secondaryButton("全屏操作画面") {
             if (MiniRuntime.pipeline == null || !MiniState.running) {
                 Toast.makeText(this, "请先启动投送", Toast.LENGTH_SHORT).show()
@@ -3223,6 +3233,11 @@ class MiniActivity : ComponentActivity() {
     }
 
     private fun detachPreview() {
+        if (previewTouchStarted) {
+            MiniRuntime.receiver?.sendTouch(1, lastX, lastY)
+            preview.parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        previewTouchStarted = false
         if (!attached) return
         runCatching { MiniRuntime.pipeline?.clearPreview() }
         runCatching { previewSurface?.release() }
@@ -3254,7 +3269,10 @@ class MiniActivity : ComponentActivity() {
     }
 
     private fun handlePreviewTouch(view: View, event: MotionEvent): Boolean {
-        val pointer = if (event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+        if (event.actionMasked != MotionEvent.ACTION_DOWN && !previewTouchStarted) return true
+        val pointer = if (event.actionMasked == MotionEvent.ACTION_POINTER_UP ||
+            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN
+        ) {
             event.actionIndex
         } else {
             event.findPointerIndex(event.getPointerId(0)).coerceAtLeast(0)
@@ -3262,6 +3280,8 @@ class MiniActivity : ComponentActivity() {
         val mapped = mapPoint(event.getX(pointer), event.getY(pointer), view.width, view.height)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> if (mapped != null) {
+                previewTouchStarted = true
+                view.parent?.requestDisallowInterceptTouchEvent(true)
                 lastX = mapped.first
                 lastY = mapped.second
                 MiniRuntime.receiver?.sendTouch(0, lastX, lastY)
@@ -3299,36 +3319,43 @@ class MiniActivity : ComponentActivity() {
                     mapped.second,
                 )
             }
-            MotionEvent.ACTION_UP -> MiniRuntime.receiver?.sendTouch(1, lastX, lastY)
-            MotionEvent.ACTION_CANCEL -> MiniRuntime.receiver?.sendTouch(1, lastX, lastY)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                previewTouchStarted = false
+                view.parent?.requestDisallowInterceptTouchEvent(false)
+                MiniRuntime.receiver?.sendTouch(1, lastX, lastY)
+            }
         }
         return true
     }
 
-    private fun mapPoint(x: Float, y: Float, w: Int, h: Int): Pair<Int, Int>? {
-        if (w <= 0 || h <= 0) return null
-        val sourceAspect = MiniState.sourceWidth.toFloat() / MiniState.sourceHeight
-        val viewAspect = w.toFloat() / h
-        val drawW: Float
-        val drawH: Float
-        if (sourceAspect > viewAspect) {
-            drawW = w.toFloat()
-            drawH = drawW / sourceAspect
-        } else {
-            drawH = h.toFloat()
-            drawW = drawH * sourceAspect
+    private fun mapPoint(x: Float, y: Float, w: Int, h: Int): Pair<Int, Int>? =
+        mapPhonePreviewPoint(x, y, w, h, MiniState.sourceWidth, MiniState.sourceHeight)
+
+    private fun updateProjectionPreviewHeight() {
+        if (!::projectionPreviewFrame.isInitialized) return
+        val frame = projectionPreviewFrame
+        val parent = frame.parent as? LinearLayout ?: return
+        val params = frame.layoutParams as LinearLayout.LayoutParams
+        val contentWidth = parent.width - parent.paddingLeft - parent.paddingRight -
+            params.leftMargin - params.rightMargin - frame.paddingLeft - frame.paddingRight
+        val activeProjection = MiniState.running && !MiniState.localOnly
+        val height = projectionPreviewHeight(
+            contentWidth = contentWidth,
+            windowHeight = projectionScroll.height,
+            paddingHeight = frame.paddingTop + frame.paddingBottom,
+            compactHeight = dp(responsivePreviewHeight(200)),
+            sourceWidth = if (activeProjection) MiniState.sourceWidth else 0,
+            sourceHeight = if (activeProjection) MiniState.sourceHeight else 0,
+        )
+        if (params.height != height) {
+            params.height = height
+            frame.layoutParams = params
         }
-        val left = (w - drawW) / 2f
-        val top = (h - drawH) / 2f
-        if (x < left || x >= left + drawW || y < top || y >= top + drawH) return null
-        return (((x - left) * MiniState.sourceWidth / drawW).toInt()
-            .coerceIn(0, MiniState.sourceWidth - 1)) to
-            (((y - top) * MiniState.sourceHeight / drawH).toInt()
-                .coerceIn(0, MiniState.sourceHeight - 1))
     }
 
     private fun render() {
         if (!::status.isInitialized) return
+        updateProjectionPreviewHeight()
         val vehicle = MotoVehiclePrefs.load(this)
         status.text = MiniState.status
         status.textSize = if (MiniState.status.length > 24) 18f else 21f
