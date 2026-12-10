@@ -41,6 +41,7 @@ class CarPlusBridgeService : Service() {
     private var liveUpdateLogged = false
     private var connectionFailure: String? = null
     @Volatile private var stopRequested = false
+    private lateinit var displayScope: VehicleDisplayScope
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val main = Handler(Looper.getMainLooper())
@@ -73,13 +74,18 @@ class CarPlusBridgeService : Service() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_APPLY_CARLIFE_SOURCE) {
-            if (MiniState.serviceActive) {
+            if (MiniState.serviceActive && ::displayScope.isInitialized &&
+                displayScope.key == VehicleDisplayProfileStore.scope(this).key
+            ) {
                 val source = CarlifeSourceResolutions.normalize(
                     intent.getIntExtra(EXTRA_SOURCE_WIDTH, 0),
                     intent.getIntExtra(EXTRA_SOURCE_HEIGHT, 0),
                 )
                 restartReceiverForSource(source, "manual selection")
             }
+            return if (ninebotWakeRequired) START_NOT_STICKY else START_STICKY
+        }
+        if (MiniState.serviceActive && !stopRequested) {
             return if (ninebotWakeRequired) START_NOT_STICKY else START_STICKY
         }
         stopRequested = false
@@ -110,6 +116,10 @@ class CarPlusBridgeService : Service() {
                 onNinebotWakeLost("仪表开屏会话已失效，请重新蓝牙唤醒")
             }
         }
+        displayScope = VehicleDisplayProfileStore.scope(this).let { scope ->
+            ninebotWakeModel?.let { scope.copy(selection = it) } ?: scope
+        }
+        MiniState.activeDisplayScope = displayScope.key
         if (sourceOnly) {
             val localScreen = LocalCarLifeDisplay.sourceForScreen(
                 resources.displayMetrics.widthPixels,
@@ -137,7 +147,7 @@ class CarPlusBridgeService : Service() {
     }
 
     private fun connectVehicle() {
-        val vehicle = MotoVehiclePrefs.load(this)
+        val vehicle = displayScope.vehicle
         if (vehicle == null) {
             MiniState.setWifi("尚未选择车辆", Stage.ERROR)
             MiniState.setCar("请先在${Brand.CHINESE_NAME}扫码", Stage.OFF)
@@ -209,14 +219,14 @@ class CarPlusBridgeService : Service() {
         MiniState.running = true
         MiniState.serviceActive = true
         MiniState.resetVideoCodecs()
+        val scope = displayScope
         MiniState.update("正在启动手机车联接收")
         val pipe = MiniVideoPipeline(MiniState::log)
         pipe.start()
         val instrumentProfile = if (sourceOnly) {
             null
         } else {
-            ninebotWakeModel?.let(InstrumentProjectionProfiles::forSelection)
-                ?: InstrumentProjectionProfiles.selected(applicationContext)
+            InstrumentProjectionProfiles.forSelection(scope.selection)
         }
         instrumentProfile?.let {
             MiniState.log(
@@ -235,8 +245,7 @@ class CarPlusBridgeService : Service() {
         } else {
             null
         }
-        InstrumentProjectionProfiles.syncSelectedCarLifeSource(applicationContext)
-        val displayProfile = VehicleDisplayProfileStore.load(applicationContext)
+        val displayProfile = VehicleDisplayProfileStore.load(applicationContext, scope)
         val sourceRequest = if (localCarLife) {
             LocalCarLifeDisplay.sourceForScreen(
                 resources.displayMetrics.widthPixels,
@@ -245,6 +254,7 @@ class CarPlusBridgeService : Service() {
         } else {
             displayProfile.sourceRequest
         }
+        MiniState.log("[DISPLAY] ${scope.selection.storageValue} CarLife request=${sourceRequest.label}")
         val input = pipe.decoderInputSurface
         if (input == null) {
             MiniState.update("视频合成器启动失败")
@@ -283,6 +293,7 @@ class CarPlusBridgeService : Service() {
                                 context = applicationContext,
                                 pipeline = pipe,
                                 log = MiniState::log,
+                                displayScope = scope,
                                 identity = instrumentProfile?.easyConnIdentity
                                     ?: EasyConnIdentityProfiles.cfmoto,
                                 announcesMirrorState = instrumentProfile?.announcesMirrorState == true,
@@ -308,9 +319,9 @@ class CarPlusBridgeService : Service() {
                         "手机音频",
                     )
                 } else if (sourceOnly) {
-                    val profile = VehicleDisplayProfileStore.load(applicationContext)
-                    val preset = InstrumentProjectionProfiles.selected(applicationContext)
-                    val reported = VehicleDisplayProfileStore.loadReportedCanvas(applicationContext)
+                    val profile = VehicleDisplayProfileStore.load(applicationContext, scope)
+                    val preset = InstrumentProjectionProfiles.forSelection(scope.selection)
+                    val reported = VehicleDisplayProfileStore.loadReportedCanvas(applicationContext, scope)
                         ?: (preset.width to preset.height)
                     val output = profile.resolveOutput(reported.first, reported.second)
                     pipeline?.configureBikeCanvas(
@@ -437,9 +448,9 @@ class CarPlusBridgeService : Service() {
 
     private fun resolveProjectionRoute(): MotoP2p.Route? {
         HostedNetworkRoute.current()?.let { return it }
-        val vehicle = MotoVehiclePrefs.load(this) ?: return null
-        MotoP2p.retainedUsableRoute(vehicle.ssid)?.let { return it }
-        if (!MotoWifi.isConnectedToVehicle(applicationContext, vehicle.ssid)) return null
+        val vehicle = displayScope.vehicle ?: return null
+        MotoP2p.retainedUsableRoute(vehicle.ssid, vehicle.p2pAddress)?.let { return it }
+        if (!MotoWifi.isConnectedToVehicle(applicationContext, vehicle.ssid, vehicle.p2pAddress)) return null
         val cm = getSystemService(ConnectivityManager::class.java)
         val network = MotoWifi.network ?: cm.activeNetwork ?: return null
         val capabilities = cm.getNetworkCapabilities(network) ?: return null
@@ -457,9 +468,6 @@ class CarPlusBridgeService : Service() {
     private fun notifyReportedCarLifeSource(source: CarlifeSourceResolution) {
         main.post {
             if (stopRequested || !MiniState.serviceActive) return@post
-            if (InstrumentProjectionProfiles.selected(applicationContext).ninebotModel != null) {
-                return@post
-            }
             MiniState.log(
                 "[CAR+] reported CarLife source ${source.label} saved for next reconnect",
             )
@@ -552,6 +560,7 @@ class CarPlusBridgeService : Service() {
         connectionFailure = null
         MiniState.running = false
         MiniState.serviceActive = false
+        MiniState.activeDisplayScope = null
         MiniState.localOnly = false
         MiniState.localCarLife = false
         try {

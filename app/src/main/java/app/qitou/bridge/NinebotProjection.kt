@@ -140,47 +140,6 @@ object InstrumentProjectionProfiles {
     fun selected(context: Context): InstrumentProjectionProfile =
         forSelection(InstrumentSelectionStore.load(context))
 
-    fun resolvedCarLifeSource(context: Context): CarlifeSourceResolution {
-        val selected = selected(context)
-        return selected.ninebotModel?.let {
-            CarlifeSourceResolutions.normalize(it.width, it.height)
-        } ?: if (InstrumentSelectionStore.load(context) == InstrumentSelection.KOVE_450RR_EC) {
-            CarlifeSourceResolutions.normalize(kove450rrEc.width, kove450rrEc.height)
-        } else {
-            VehicleDisplayProfileStore.load(context).sourceRequest
-        }
-    }
-
-    fun syncSelectedCarLifeSource(
-        context: Context,
-        force: Boolean = false,
-    ): CarlifeSourceResolution {
-        val selection = InstrumentSelectionStore.load(context)
-        val selected = forSelection(selection)
-        val current = VehicleDisplayProfileStore.load(context)
-        val fixed = selected.ninebotModel?.let {
-            CarlifeSourceResolutions.normalize(it.width, it.height)
-        } ?: if (selection == InstrumentSelection.KOVE_450RR_EC) {
-            CarlifeSourceResolutions.normalize(selected.width, selected.height)
-        } else {
-            return current.sourceRequest
-        }
-        if (!force && InstrumentSelectionStore.isSourceInitialized(context, selection)) {
-            return current.sourceRequest
-        }
-        if (current.sourceRequest != fixed || current.sourceFollowsReported) {
-            VehicleDisplayProfileStore.save(
-                context,
-                current.copy(
-                    sourceWidth = fixed.width,
-                    sourceHeight = fixed.height,
-                    sourceFollowsReported = false,
-                ),
-            )
-        }
-        InstrumentSelectionStore.markSourceInitialized(context, selection)
-        return fixed
-    }
 }
 
 object InstrumentSelectionStore {
@@ -195,22 +154,17 @@ object InstrumentSelectionStore {
         )
 
     fun save(context: Context, selection: InstrumentSelection) {
+        VehicleDisplayProfileStore.captureLegacySelection(context)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY, selection.storageValue)
             .apply()
     }
 
-    fun isSourceInitialized(context: Context, selection: InstrumentSelection): Boolean =
+    internal fun legacySourcePreset(context: Context): InstrumentSelection? =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_SOURCE_INITIALIZED, null) == selection.storageValue
-
-    fun markSourceInitialized(context: Context, selection: InstrumentSelection) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_SOURCE_INITIALIZED, selection.storageValue)
-            .apply()
-    }
+            .getString(KEY_SOURCE_INITIALIZED, null)?.let(InstrumentSelection::fromStorage)
+            ?.takeUnless { it == InstrumentSelection.GENERIC_PXC }
 }
 
 /**

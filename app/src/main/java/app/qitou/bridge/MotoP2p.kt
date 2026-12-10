@@ -47,6 +47,7 @@ class MotoP2p(private val context: Context) {
     companion object {
         @Volatile private var retainedRoute: Route? = null
         @Volatile private var retainedSsid: String = ""
+        @Volatile private var retainedOwnerAddress: String? = null
         @Volatile private var retainedManager: WifiP2pManager? = null
         @Volatile private var retainedChannel: WifiP2pManager.Channel? = null
         @Volatile private var retainedConfirmedAt = 0L
@@ -65,6 +66,7 @@ class MotoP2p(private val context: Context) {
             channel: WifiP2pManager.Channel,
             route: Route,
             ssid: String,
+            ownerAddress: String?,
         ) {
             val previousChannel = retainedChannel
             stopRetainedMonitor()
@@ -72,6 +74,7 @@ class MotoP2p(private val context: Context) {
             retainedChannel = channel
             retainedRoute = route
             retainedSsid = ssid
+            retainedOwnerAddress = P2pPeerIdentity.address(ownerAddress)
             retainedConfirmedAt = SystemClock.elapsedRealtime()
             if (previousChannel != null && previousChannel !== channel && Build.VERSION.SDK_INT >= 27) {
                 runCatching { previousChannel.close() }
@@ -96,6 +99,7 @@ class MotoP2p(private val context: Context) {
             retainedChannel = null
             retainedRoute = null
             retainedSsid = ""
+            retainedOwnerAddress = null
             retainedConfirmedAt = 0L
         }
 
@@ -191,7 +195,7 @@ class MotoP2p(private val context: Context) {
                                 manager.requestGroupInfo(channel) groupCallback@{ group ->
                                     if (generation != retainedGeneration || !pending) return@groupCallback
                                     if (group == null ||
-                                        !group.networkName.equals(retainedSsid, ignoreCase = true)
+                                        !groupMatchesTarget(group, retainedSsid, retainedOwnerAddress)
                                     ) {
                                         finish(null, lost = true)
                                     } else {
@@ -209,11 +213,12 @@ class MotoP2p(private val context: Context) {
             retainedMain.postDelayed(poll, 2_000L)
         }
 
-        fun retainedUsableRoute(expectedSsid: String? = null): Route? {
+        fun retainedUsableRoute(expectedSsid: String? = null, expectedAddress: String? = null): Route? {
             val route = retainedRoute ?: return null
             if (expectedSsid != null && !expectedSsid.equals(retainedSsid, ignoreCase = true)) {
                 return null
             }
+            if (!P2pPeerIdentity.matches(expectedAddress, retainedOwnerAddress, nameMatches = true)) return null
             if (retainedChannel == null ||
                 SystemClock.elapsedRealtime() - retainedConfirmedAt > 5_000L
             ) {
@@ -254,6 +259,7 @@ class MotoP2p(private val context: Context) {
         fun recoverExisting(
             context: Context,
             expectedSsid: String,
+            expectedAddress: String? = null,
             onConnected: (Route, String) -> Unit,
             onUnavailable: () -> Unit,
             isStillWanted: () -> Boolean = { true },
@@ -311,7 +317,7 @@ class MotoP2p(private val context: Context) {
                                 return@requestGroupInfo
                             }
                             if (group == null ||
-                                !group.networkName.equals(expectedSsid, ignoreCase = true)
+                                !groupMatchesTarget(group, expectedSsid, expectedAddress)
                             ) {
                                 unavailable()
                                 return@requestGroupInfo
@@ -327,7 +333,8 @@ class MotoP2p(private val context: Context) {
                                 } else {
                                     completed = true
                                     handler.removeCallbacks(timeout)
-                                    retainConnection(context, manager, channel, route, expectedSsid)
+                                    retainConnection(context, manager, channel, route, expectedSsid,
+                                        group.owner?.deviceAddress)
                                     onConnected(route, expectedSsid)
                                 }
                             }
@@ -336,6 +343,10 @@ class MotoP2p(private val context: Context) {
                 }
             }.onFailure { unavailable() }
         }
+
+        private fun groupMatchesTarget(group: WifiP2pGroup, ssid: String, address: String?): Boolean =
+            !group.isGroupOwner && group.networkName.equals(ssid, ignoreCase = true) &&
+                P2pPeerIdentity.matches(address, group.owner?.deviceAddress, nameMatches = true)
 
         fun isP2pSsid(ssid: String): Boolean {
             val text = ssid.uppercase(Locale.ROOT)
@@ -599,6 +610,7 @@ class MotoP2p(private val context: Context) {
                         if (group != null && wanted != null && matchesGroup(wanted, group)) {
                             MiniState.log("[P2P] group formed while connecting to $peerName")
                             resolveRoute(context, group, info, 20) { route ->
+                                if (!connecting || pendingPeer !== wanted) return@resolveRoute
                                 if (route == null) {
                                     fail("P2P 接口或 IPv4 尚未就绪")
                                 } else {
@@ -609,7 +621,8 @@ class MotoP2p(private val context: Context) {
                                         p2pManager,
                                         p2pChannel,
                                         route,
-                                        group.networkName.orEmpty(),
+                                        group.networkName.orEmpty().ifBlank { wanted.name },
+                                        group.owner?.deviceAddress,
                                     )
                                     MiniState.log(
                                         "[P2P] connected group=${group.networkName} " +
@@ -620,7 +633,7 @@ class MotoP2p(private val context: Context) {
                                     )
                                     connectCallbacks?.onConnected?.invoke(
                                         route,
-                                        group.networkName.orEmpty(),
+                                        group.networkName.orEmpty().ifBlank { wanted.name },
                                     )
                                     connectCallbacks = null
                                 }
@@ -651,9 +664,11 @@ class MotoP2p(private val context: Context) {
     private fun matchesGroup(peer: Peer, group: WifiP2pGroup): Boolean {
         val owner = group.owner ?: return false
         if (group.isGroupOwner) return false
-        return owner.deviceAddress.equals(peer.address, ignoreCase = true) ||
+        return P2pPeerIdentity.matches(
+            peer.address, owner.deviceAddress,
             owner.deviceName.equals(peer.name, ignoreCase = true) ||
-            group.networkName.equals(peer.name, ignoreCase = true)
+                group.networkName.equals(peer.name, ignoreCase = true),
+        )
     }
 
     private fun isVehiclePeer(device: WifiP2pDevice): Boolean =

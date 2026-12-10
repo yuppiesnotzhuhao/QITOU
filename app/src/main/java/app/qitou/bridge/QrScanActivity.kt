@@ -396,7 +396,9 @@ class QrScanActivity : ComponentActivity() {
                     saving = true
                     val appContext = applicationContext
                     executor.execute {
+                        val saved = MotoVehiclePrefs.save(appContext, vehicle)
                         if (
+                            saved &&
                             vehicle.connectionMode == VehicleConnectionMode.BLE_PROVISIONED &&
                             vehicle.modelId == "21318"
                         ) {
@@ -404,12 +406,7 @@ class QrScanActivity : ComponentActivity() {
                                 appContext,
                                 InstrumentSelection.KOVE_450RR_EC,
                             )
-                            InstrumentProjectionProfiles.syncSelectedCarLifeSource(
-                                appContext,
-                                force = true,
-                            )
                         }
-                        val saved = MotoVehiclePrefs.save(appContext, vehicle)
                         runOnUiThread {
                             if (saved) {
                                 MiniState.update("已读取 ${vehicle.ssid}")

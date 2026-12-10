@@ -24,6 +24,7 @@ data class MotoVehicle(
     val action: Int = 1,
     val sn: String? = null,
     val connectionMode: VehicleConnectionMode = VehicleConnectionMode.WIFI_AP,
+    val p2pAddress: String? = null,
 ) {
     val displayName: String get() = name?.takeIf { it.isNotBlank() } ?: ssid
     val isOpenNetwork: Boolean get() = password.isBlank()
@@ -104,6 +105,10 @@ data class MotoVehicle(
             return MotoVehicle(cleanSsid, password, null, null, cleanSsid)
         }
 
+        internal fun wifiDirect(groupSsid: String, peerName: String, peerAddress: String): MotoVehicle? {
+            return manual(groupSsid.ifBlank { peerName }, "")?.copy(p2pAddress = P2pPeerIdentity.address(peerAddress))
+        }
+
         private fun queryMap(raw: String): Map<String, String> {
             val query = raw.substringAfter('?', "").substringBefore('#')
             if (query.isBlank()) return emptyMap()
@@ -155,13 +160,23 @@ object MotoVehiclePrefs {
     @Volatile private var cacheLoaded = false
     @Volatile private var cachedVehicle: MotoVehicle? = null
 
+    internal fun legacyDisplayIdentity(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return prefs.getString("mac", null)?.takeIf(String::isNotBlank)
+            ?: prefs.getString("sn", null)?.takeIf(String::isNotBlank)
+            ?: prefs.getString("ssid", null)
+            ?: "__local__"
+    }
+
     fun save(context: Context, vehicle: MotoVehicle): Boolean =
         runCatching {
+            VehicleDisplayProfileStore.captureLegacySelection(context)
             val encryptedPassword = VehicleSecretStore.encrypt(context, vehicle.password)
             val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("ssid", vehicle.ssid)
                 .putString("password_cipher", encryptedPassword)
                 .putString("mac", vehicle.mac)
+                .putString("p2p_address", vehicle.p2pAddress)
                 .putString("model", vehicle.modelId)
                 .putString("name", vehicle.name)
                 .putInt("action", vehicle.action)
@@ -201,6 +216,7 @@ object MotoVehiclePrefs {
             ssid = ssid,
             password = password,
             mac = p.getString("mac", null),
+            p2pAddress = P2pPeerIdentity.address(p.getString("p2p_address", null)),
             modelId = p.getString("model", null),
             name = p.getString("name", null),
             action = p.getInt("action", 1),

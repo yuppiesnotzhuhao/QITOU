@@ -41,6 +41,7 @@ object MiniState {
 
     @Volatile var running: Boolean = false
     @Volatile var serviceActive: Boolean = false
+    @Volatile internal var activeDisplayScope: String? = null
     @Volatile var localOnly: Boolean = false
     @Volatile var localCarLife: Boolean = false
     @Volatile var localScreenWidth: Int = 0

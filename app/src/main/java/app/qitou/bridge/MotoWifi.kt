@@ -44,7 +44,7 @@ object MotoWifi {
         onError: (String) -> Unit,
     ) {
         MiniState.attach(context)
-        if (connecting && desired?.ssid == vehicle.ssid) {
+        if (connecting && desired == vehicle) {
             readyCallback = onReady
             errorCallback = onError
             shouldMaintain = true
@@ -62,25 +62,36 @@ object MotoWifi {
         }
         MiniState.setVehicle(vehicle.displayName)
         val cm = context.getSystemService(ConnectivityManager::class.java)
-        val reusable = findVehicleWifi(context, vehicle.ssid)
+        val expectedAddress = vehicle.p2pAddress
+        val retained = MotoP2p.retainedUsableRoute(vehicle.ssid, expectedAddress)
+        if (retained != null && adoptExternalNetwork(context, retained, vehicle)) {
+            main.post {
+                if (generation == maintainGeneration && shouldMaintain && desired == vehicle) readyCallback?.invoke()
+            }
+            return
+        }
+        val reusable = if (expectedAddress == null) findVehicleWifi(context, vehicle.ssid) else null
         if (reusable != null && !connecting) {
             network = reusable
             p2pSsid = null
             MiniState.setWifi("Wi-Fi 已连接 ${vehicle.ssid}", Stage.OK)
             monitorWifi(context.applicationContext, vehicle.ssid, reusable)
-            main.post(onReady)
+            main.post {
+                if (generation == maintainGeneration && shouldMaintain && desired == vehicle) readyCallback?.invoke()
+            }
             return
         }
         network = null
         if (connecting) return
-        if (MotoP2p.isP2pSsid(vehicle.ssid)) {
+        if (expectedAddress != null || MotoP2p.isP2pSsid(vehicle.ssid)) {
             connecting = true
             MiniState.setWifi("正在恢复 ${vehicle.ssid} · P2P", Stage.WAIT)
             MotoP2p.recoverExisting(
                 context = context.applicationContext,
                 expectedSsid = vehicle.ssid,
+                expectedAddress = expectedAddress,
                 onConnected = { route, ssid ->
-                    if (!shouldMaintain || desired?.ssid != vehicle.ssid) return@recoverExisting
+                    if (generation != maintainGeneration || !shouldMaintain || desired != vehicle) return@recoverExisting
                     network = route.network
                     p2pSsid = ssid
                     connecting = false
@@ -88,16 +99,20 @@ object MotoWifi {
                     reconnectScheduled = false
                     route.network?.let { runCatching { ProcessNetworkBinding.set(cm, it) } }
                     MiniState.setWifi("P2P 直连 · $ssid", Stage.OK)
-                    main.post { readyCallback?.invoke() }
+                    main.post {
+                        if (generation == maintainGeneration && shouldMaintain && desired == vehicle) readyCallback?.invoke()
+                    }
                 },
                 onUnavailable = {
-                    if (shouldMaintain && desired?.ssid == vehicle.ssid) {
+                    if (generation == maintainGeneration && shouldMaintain && desired == vehicle) {
                         connecting = false
-                        requestJoin(context.applicationContext)
+                        if (expectedAddress != null) {
+                            failAndStop("无法确认所选车机，请重新搜索车机 Wi-Fi")
+                        } else requestJoin(context.applicationContext)
                     }
                 },
                 isStillWanted = {
-                    generation == maintainGeneration && shouldMaintain && desired?.ssid == vehicle.ssid
+                    generation == maintainGeneration && shouldMaintain && desired == vehicle
                 },
             )
             return
@@ -108,6 +123,10 @@ object MotoWifi {
     private fun requestJoin(context: Context) {
         val vehicle = desired ?: return
         if (!shouldMaintain) return
+        if (vehicle.p2pAddress != null) {
+            failAndStop("无法确认所选车机，请重新搜索车机 Wi-Fi")
+            return
+        }
         if (MotoP2p.isBusy()) {
             connecting = false
             MiniState.setWifi("正在等待 P2P 搜索完成", Stage.WAIT)
@@ -247,10 +266,11 @@ object MotoWifi {
     fun adoptExternalNetwork(
         context: Context,
         route: MotoP2p.Route,
-        ssid: String,
+        vehicle: MotoVehicle,
     ): Boolean {
         val cm = context.getSystemService(ConnectivityManager::class.java)
-        if (MotoP2p.retainedUsableRoute(ssid) == null) return false
+        val ssid = vehicle.ssid
+        if (MotoP2p.retainedUsableRoute(ssid, vehicle.p2pAddress) != route) return false
         val external = route.network
         if (external != null) {
             val caps = cm.getNetworkCapabilities(external) ?: return false
@@ -270,8 +290,9 @@ object MotoWifi {
     }
 
     /** Ordinary Wi-Fi and Wi-Fi Direct can be active independently. */
-    fun isConnectedToVehicle(context: Context, expectedSsid: String): Boolean {
-        if (MotoP2p.retainedUsableRoute(expectedSsid) != null) return true
+    fun isConnectedToVehicle(context: Context, expectedSsid: String, expectedAddress: String? = null): Boolean {
+        if (MotoP2p.retainedUsableRoute(expectedSsid, expectedAddress) != null) return true
+        if (expectedAddress != null) return false
         if (p2pSsid.equals(expectedSsid, ignoreCase = true)) return false
         return findVehicleWifi(context, expectedSsid) != null
     }
@@ -291,17 +312,19 @@ object MotoWifi {
     }
 
     private fun scheduleP2pRecovery(context: Context, ssid: String, generation: Int) {
+        val vehicle = desired ?: return
         if (p2pRecovery != null || !shouldMaintain || generation != maintainGeneration ||
-            !desired?.ssid.equals(ssid, ignoreCase = true)
+            !vehicle.ssid.equals(ssid, ignoreCase = true)
         ) return
         fun wanted(): Boolean = shouldMaintain && generation == maintainGeneration &&
-            desired?.ssid.equals(ssid, ignoreCase = true) && p2pSsid.equals(ssid, ignoreCase = true)
+            desired == vehicle && p2pSsid.equals(ssid, ignoreCase = true)
         val recovery = Runnable {
             p2pRecovery = null
             if (!wanted()) return@Runnable
             MotoP2p.recoverExisting(
                 context = context,
                 expectedSsid = ssid,
+                expectedAddress = vehicle.p2pAddress,
                 onConnected = { route, actualSsid ->
                     if (wanted()) {
                         network = route.network

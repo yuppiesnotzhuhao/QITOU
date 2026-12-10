@@ -30,6 +30,7 @@ class MotoLink(
     private val context: Context,
     private val pipeline: MiniVideoPipeline,
     private val log: (String) -> Unit,
+    private val displayScope: VehicleDisplayScope,
     private val identity: EasyConnIdentityProfile = EasyConnIdentityProfiles.cfmoto,
     private val announcesMirrorState: Boolean = false,
     private val onCarLifeSourceChanged: (CarlifeSourceResolution) -> Unit = {},
@@ -111,7 +112,7 @@ class MotoLink(
             )
             return true
         }
-        val p2pRoute = MotoP2p.retainedUsableRoute()
+        val p2pRoute = verifiedP2pRoute()
         if (p2pRoute != null) {
             network = p2pRoute.network
             gateway = p2pRoute.remoteAddress
@@ -125,6 +126,7 @@ class MotoLink(
             return true
         }
         p2pInterface = null
+        if (displayScope.vehicle?.p2pAddress != null) return false
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val net = MotoWifi.network ?: cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
@@ -535,20 +537,30 @@ class MotoLink(
                 negotiatedWidth = config.width
                 negotiatedHeight = config.height
                 captureSeen = true
-                val sourceChanged = VehicleDisplayProfileStore.applyReportedCanvasToSource(
-                    context,
-                    config.width,
-                    config.height,
-                )
-                val profile = VehicleDisplayProfileStore.load(context)
+                // A valid report is independent of the phone's ability to encode the canvas.
+                if (running.get()) VehicleDisplayProfileStore.recordReportedCanvas(
+                    context, displayScope, config.width, config.height,
+                )?.let(onCarLifeSourceChanged)
+                val profile = VehicleDisplayProfileStore.load(context, displayScope)
                 val output = profile.resolveOutput(config.width, config.height)
-                pipeline.configureBikeCanvas(
-                    output.first,
-                    output.second,
-                    profile.mode.screenFit(),
-                    profile.insets,
-                    fps = config.fps,
+                log(
+                    "[PXC] capture reported=${config.width}x${config.height}@${config.fps} " +
+                        "output=${output.first}x${output.second} " +
+                        "encoder=${config.encoder} extension=${config.extensionFlag} " +
+                        "rawLen=${body.size} hex=${body.toHexPreview()}",
                 )
+                try {
+                    pipeline.configureBikeCanvas(
+                        output.first,
+                        output.second,
+                        profile.mode.screenFit(),
+                        profile.insets,
+                        fps = config.fps,
+                    )
+                } catch (error: Exception) {
+                    MiniState.setPxc("已获取车机尺寸，但手机编码器启动失败", Stage.ERROR)
+                    throw error
+                }
                 MiniState.setOutputSize(output.first, output.second, profile.summary())
                 MiniState.update(
                     "车机画布 ${output.first}×${output.second}@${config.fps} · ${profile.summary()}",
@@ -557,21 +569,12 @@ class MotoLink(
                     "车机输出 ${output.first}×${output.second} · ${profile.mode.label}",
                     Stage.OK,
                 )
-                log(
-                    "[PXC] capture reported=${config.width}x${config.height}@${config.fps} " +
-                        "output=${output.first}x${output.second} " +
-                        "encoder=${config.encoder} extension=${config.extensionFlag} " +
-                        "rawLen=${body.size} hex=${body.toHexPreview()}",
-                )
                 val reply = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
                 reply.putInt(0, config.encoder)
                 reply.putShort(4, output.first.toShort())
                 reply.putShort(6, output.second.toShort())
                 reply.put(8, config.extensionFlag.toByte())
                 req(out, 17, reply.array())
-                if (sourceChanged) {
-                    onCarLifeSourceChanged(profile.sourceRequest)
-                }
             }
             48 -> req(out, 49, ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
                 .putInt(0, 3).putInt(4, 1).array())
@@ -682,7 +685,7 @@ class MotoLink(
                 if (!running.get()) return
                 val now = SystemClock.elapsedRealtime()
                 val hostedRoute = HostedNetworkRoute.current()
-                val p2pRoute = if (hostedRoute == null) MotoP2p.retainedUsableRoute() else null
+                val p2pRoute = if (hostedRoute == null) verifiedP2pRoute() else null
                 if (hostedRoute != null) {
                     if (localIp?.hostAddress != hostedRoute.localAddress.hostAddress ||
                         gateway?.hostAddress != hostedRoute.remoteAddress.hostAddress
@@ -698,6 +701,14 @@ class MotoLink(
                         continue
                     }
                 } else {
+                    if (displayScope.vehicle?.p2pAddress != null) {
+                        if (synchronized(cycleLock) { servers.isNotEmpty() }) {
+                            rearm("等待确认所选车机 Wi-Fi", 1_000L)
+                        } else {
+                            MiniState.setPxc("等待确认所选车机 Wi-Fi", Stage.WAIT)
+                        }
+                        continue
+                    }
                     val cm = context.getSystemService(ConnectivityManager::class.java)
                     val active = MotoWifi.network
                     val activeCaps = active?.let(cm::getNetworkCapabilities)
@@ -752,6 +763,10 @@ class MotoLink(
                 Thread.sleep(1_000)
             }
         }
+    }
+
+    private fun verifiedP2pRoute(): MotoP2p.Route? = displayScope.vehicle?.let {
+        MotoP2p.retainedUsableRoute(it.ssid, it.p2pAddress)
     }
 
     private fun rearm(reason: String, delayMs: Long) {

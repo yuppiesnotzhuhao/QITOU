@@ -1831,10 +1831,6 @@ class MiniActivity : ComponentActivity() {
     private fun applyInstrumentSelection(selection: InstrumentSelection) {
         val previous = InstrumentSelectionStore.load(this)
         InstrumentSelectionStore.save(this, selection)
-        InstrumentProjectionProfiles.syncSelectedCarLifeSource(
-            this,
-            force = previous != selection,
-        )
         MiniState.log("[LINK] selected ${selection.storageValue}")
         Toast.makeText(
             this,
@@ -1857,7 +1853,7 @@ class MiniActivity : ComponentActivity() {
             preset.transport == InstrumentTransport.NINEBOT_RTP -> preset.label
             else -> "跟随车机上报"
         }
-        val source = InstrumentProjectionProfiles.resolvedCarLifeSource(this)
+        val source = current.sourceRequest
         var selectedMode = current.mode
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2079,10 +2075,11 @@ class MiniActivity : ComponentActivity() {
         VehicleDisplayProfileStore.save(this, profile)
         val outputChanged = current.customWidth != profile.customWidth ||
             current.customHeight != profile.customHeight
-        if (outputChanged && MiniState.serviceActive) {
+        val matchesActive = MiniState.activeDisplayScope == VehicleDisplayProfileStore.scope(this).key
+        if (MiniState.serviceActive && (outputChanged || !matchesActive)) {
             Toast.makeText(
                 this,
-                "自定义分辨率已保存，重新连接后生效",
+                "画面适配已保存，重新连接该车机后生效",
                 Toast.LENGTH_LONG,
             ).show()
         } else {
@@ -2124,13 +2121,12 @@ class MiniActivity : ComponentActivity() {
     }
 
     private fun showCarlifeSourceDialog() {
-        val selectedInstrument = InstrumentProjectionProfiles.selected(this)
-        val ninebotDefault = selectedInstrument.ninebotModel?.let {
-            CarlifeSourceResolutions.normalize(it.width, it.height)
-        }
-        val currentProfile = VehicleDisplayProfileStore.load(this)
-        var selected = InstrumentProjectionProfiles.resolvedCarLifeSource(this)
-        var followsReported = ninebotDefault == null && currentProfile.sourceFollowsReported
+        val scope = VehicleDisplayProfileStore.scope(this)
+        val selectedInstrument = InstrumentProjectionProfiles.forSelection(scope.selection)
+        val modelDefault = scope.modelSourceDefault
+        val currentProfile = VehicleDisplayProfileStore.load(this, scope)
+        var selected = currentProfile.sourceRequest
+        var followsReported = currentProfile.sourceFollowsReported
         var customSelected =
             !followsReported &&
                 CarlifeSourceResolutions.presets.none { it == currentProfile.sourceRequest }
@@ -2152,8 +2148,8 @@ class MiniActivity : ComponentActivity() {
             text = "这是向手机 CarLife 发送端请求的视频编码尺寸，不影响车机输出分辨率。\n\n" +
                 "$actualStatus\n" +
                 (
-                    if (ninebotDefault != null) {
-                        "${selectedInstrument.label}默认请求 ${ninebotDefault.label}；" +
+                    if (modelDefault != null) {
+                        "${selectedInstrument.label}默认请求 ${modelDefault.label}；" +
                             "仍可手动选择或输入其他尺寸覆盖。\n"
                     } else {
                         "默认跟随车机上报尺寸；手动选择预设或修改数值后会固定为自定义值。\n"
@@ -2205,8 +2201,10 @@ class MiniActivity : ComponentActivity() {
 
         fun updateCustomHint() {
             if (followsReported) {
-                val reported = VehicleDisplayProfileStore.loadReportedCanvas(this@MiniActivity)
-                customHint.text = if (reported != null) {
+                val reported = VehicleDisplayProfileStore.loadReportedCanvas(this@MiniActivity, scope)
+                customHint.text = if (modelDefault != null) {
+                    "使用当前型号的默认请求 ${modelDefault.label}。"
+                } else if (reported != null) {
                     "正在跟随车机上报：${reported.first}×${reported.second}；" +
                         "后续收到新尺寸会自动更新。"
                 } else {
@@ -2242,12 +2240,10 @@ class MiniActivity : ComponentActivity() {
         }
 
         fun currentReportedResolution(): CarlifeSourceResolution =
-            ninebotDefault ?: VehicleDisplayProfileStore.loadReportedCanvas(this)
-                ?.let { CarlifeSourceResolutions.normalize(it.first, it.second) }
-            ?: CarlifeSourceResolutions.default
+            scope.defaultSource(VehicleDisplayProfileStore.loadReportedCanvas(this, scope))
 
         fun selectReportedDefault() {
-            followsReported = ninebotDefault == null
+            followsReported = true
             selected = currentReportedResolution()
             customSelected =
                 CarlifeSourceResolutions.presets.none { it == selected }
@@ -2261,7 +2257,7 @@ class MiniActivity : ComponentActivity() {
 
         val reportedResolution = currentReportedResolution()
         followButton = secondaryButton(
-            if (ninebotDefault != null) {
+            if (modelDefault != null) {
                 "型号默认 · ${reportedResolution.label}"
             } else {
                 "跟随车机上报 · ${reportedResolution.label}"
@@ -2329,8 +2325,8 @@ class MiniActivity : ComponentActivity() {
         }
 
         content.addView(secondaryButton(
-            if (ninebotDefault != null) {
-                "恢复型号默认（${ninebotDefault.label}）"
+            if (modelDefault != null) {
+                "恢复型号默认（${modelDefault.label}）"
             } else {
                 "恢复默认（跟随车机上报）"
             },
@@ -2363,9 +2359,7 @@ class MiniActivity : ComponentActivity() {
                 }
                 val sourceRequest = when {
                     followsReported -> VehicleDisplayProfileStore
-                        .loadReportedCanvas(this)
-                        ?.let { CarlifeSourceResolutions.normalize(it.first, it.second) }
-                        ?: CarlifeSourceResolutions.default
+                        .loadReportedCanvas(this, scope).let(scope::defaultSource)
                     customSelected -> CarlifeSourceResolutions.normalize(width, height)
                     else -> selected
                 }
@@ -2378,9 +2372,11 @@ class MiniActivity : ComponentActivity() {
                     sourceHeight = sourceRequest.height,
                     sourceFollowsReported = followsReported,
                 )
-                VehicleDisplayProfileStore.save(this, updated)
+                VehicleDisplayProfileStore.save(this, updated, scope)
                 MiniState.log("[CAR+] source request set to ${sourceRequest.label}")
-                val applyingNow = MiniState.serviceActive && !MiniState.localCarLife
+                val applyingNow = MiniState.serviceActive && !MiniState.localCarLife &&
+                    MiniState.activeDisplayScope == scope.key &&
+                    VehicleDisplayProfileStore.scope(this).key == scope.key
                 if (applyingNow) {
                     CarPlusBridgeService.applyCarLifeSource(this, sourceRequest)
                 }
@@ -2388,11 +2384,11 @@ class MiniActivity : ComponentActivity() {
                 Toast.makeText(
                     this,
                     if (applyingNow && followsReported) {
-                        "已恢复跟随车机上报 ${sourceRequest.label}，正在应用"
+                        "已恢复默认请求 ${sourceRequest.label}，正在应用"
                     } else if (applyingNow) {
                         "已保存 ${sourceRequest.label}，正在重启 CarLife"
                     } else if (followsReported) {
-                        "已保存，后续连接默认跟随车机上报尺寸"
+                        "已保存，后续连接使用当前档位的默认请求"
                     } else {
                         "已保存 CarLife 源分辨率请求：${sourceRequest.label}"
                     },
@@ -3095,13 +3091,8 @@ class MiniActivity : ComponentActivity() {
                             runOnUiThread {
                                 if (p2pConnector !== connector || !dialog.isShowing) return@runOnUiThread
                                 showWaiting("Wi-Fi 已连接，正在建立车机互联…")
-                                val current = MotoVehiclePrefs.load(this)
-                                val ssid = groupSsid.ifBlank {
-                                    if (ninebotWakeId != 0L) peer.name
-                                    else current?.ssid?.takeIf(String::isNotBlank) ?: peer.name
-                                }
-                                val vehicle = if (ninebotWakeId != 0L) MotoVehicle.manual(ssid, "")
-                                else current?.copy(ssid = ssid, password = "") ?: MotoVehicle.manual(ssid, "")
+                                val vehicle = MotoVehicle.wifiDirect(groupSsid, peer.name, peer.address)
+                                val ssid = vehicle?.ssid.orEmpty()
                                 if (ninebotWakeId != 0L && !NinebotWakeSession.bindWifi(
                                         ninebotWakeId, InstrumentSelectionStore.load(this), ssid,
                                     )
@@ -3112,7 +3103,7 @@ class MiniActivity : ComponentActivity() {
                                 }
                                 if (vehicle == null ||
                                     !MotoVehiclePrefs.save(this, vehicle) ||
-                                    !MotoWifi.adoptExternalNetwork(this, route, ssid)
+                                    !MotoWifi.adoptExternalNetwork(this, route, vehicle)
                                 ) {
                                     if (ninebotWakeId != 0L) NinebotWakeSession.cancelUnclaimed(ninebotWakeId)
                                     showWaiting(
@@ -3491,16 +3482,12 @@ class MiniActivity : ComponentActivity() {
                 "当前：${formatDisplayProfileSummary(profile)}"
         }
         if (::carlifeSourceSummary.isInitialized) {
-            val profile = VehicleDisplayProfileStore.load(this)
-            val selectedInstrument = InstrumentProjectionProfiles.selected(this)
-            val source = InstrumentProjectionProfiles.resolvedCarLifeSource(this)
-            carlifeSourceSummary.text = if (selectedInstrument.ninebotModel != null) {
-                val modelSource = CarlifeSourceResolutions.normalize(
-                    selectedInstrument.width,
-                    selectedInstrument.height,
-                )
+            val scope = VehicleDisplayProfileStore.scope(this)
+            val profile = VehicleDisplayProfileStore.load(this, scope)
+            val source = profile.sourceRequest
+            carlifeSourceSummary.text = if (scope.modelSourceDefault != null) {
                 "车机投屏：${source.label}" +
-                    (if (source == modelSource) "（${selectedInstrument.label} 默认）" else "（手动覆盖）") +
+                    (if (profile.sourceFollowsReported) "（型号默认）" else "（手动覆盖）") +
                     "；" +
                     "本地 CarLife：使用手机屏幕分辨率"
             } else {

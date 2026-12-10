@@ -1,6 +1,7 @@
 package app.qitou.bridge
 
 import android.content.Context
+import android.content.SharedPreferences
 
 enum class DisplayScaleMode(
     val storageValue: String,
@@ -101,12 +102,126 @@ data class VehicleDisplayProfile(
     }
 }
 
+data class VehicleDisplayScope(
+    val selection: InstrumentSelection,
+    val vehicle: MotoVehicle?,
+) {
+    private val mac = vehicle?.mac?.takeIf(String::isNotBlank)
+    private val serial = vehicle?.sn?.takeIf(String::isNotBlank)
+    private val p2pAddress = P2pPeerIdentity.address(vehicle?.p2pAddress)
+    private val ssid = vehicle?.ssid
+    internal val legacyKey: String get() = mac ?: serial ?: ssid ?: "__local__"
+    internal val key: String get() {
+        val identity = when {
+            p2pAddress != null -> "p2p:$p2pAddress"
+            mac != null -> "mac:$mac"
+            serial != null -> "sn:$serial"
+            ssid != null -> "wifi:$ssid"
+            else -> "local"
+        }
+        return "v2_${selection.storageValue}_$identity"
+    }
+
+    internal val modelSourceDefault: CarlifeSourceResolution?
+        get() = if (selection == InstrumentSelection.GENERIC_PXC) null else
+            InstrumentProjectionProfiles.forSelection(selection).let {
+                CarlifeSourceResolutions.normalize(it.width, it.height)
+            }
+
+    internal fun defaultSource(reported: Pair<Int, Int>?): CarlifeSourceResolution =
+        modelSourceDefault ?: reported?.let { CarlifeSourceResolutions.normalize(it.first, it.second) }
+        ?: CarlifeSourceResolutions.default
+
+    internal fun resolveSource(profile: VehicleDisplayProfile, reported: Pair<Int, Int>?): VehicleDisplayProfile {
+        if (!profile.sourceFollowsReported) return profile
+        val source = defaultSource(reported)
+        return profile.copy(sourceWidth = source.width, sourceHeight = source.height)
+    }
+
+    internal fun migrateLegacy(
+        profile: VehicleDisplayProfile,
+        reported: Pair<Int, Int>?,
+        legacyFixedSelection: InstrumentSelection?,
+        originalSelection: InstrumentSelection?,
+    ): LegacyDisplaySettings? {
+        // A legacy SSID alone cannot prove that its settings belong to this newly identified peer.
+        if (p2pAddress != null) return null
+        val preset = InstrumentSelection.entries.firstOrNull {
+            copy(selection = it).modelSourceDefault == profile.sourceRequest
+        }
+        val followsValidReport = profile.sourceFollowsReported && reported != null &&
+            profile.sourceRequest == CarlifeSourceResolutions.normalize(reported.first, reported.second)
+        val knownKove = vehicle?.connectionMode == VehicleConnectionMode.BLE_PROVISIONED &&
+            vehicle.modelId == "21318"
+        val owner = when {
+            knownKove -> InstrumentSelection.KOVE_450RR_EC
+            followsValidReport || reported != null -> InstrumentSelection.GENERIC_PXC
+            !profile.sourceFollowsReported && preset == legacyFixedSelection && preset != null -> preset
+            // Custom source dimensions don't identify an instrument. Migrate to the original
+            // fixed selection only when it agrees with the old initialization marker.
+            originalSelection != null && legacyFixedSelection == originalSelection -> originalSelection
+            else -> InstrumentSelection.GENERIC_PXC
+        }
+        if (owner != selection) return null
+        val previouslyWrittenPreset = !profile.sourceFollowsReported &&
+            legacyFixedSelection != null && preset != null &&
+            (selection == InstrumentSelection.GENERIC_PXC || preset == selection)
+        val reusableReport = reported?.takeIf {
+            knownKove || followsValidReport || legacyFixedSelection == null
+        }
+        return LegacyDisplaySettings(
+            profile = if (previouslyWrittenPreset) profile.copy(sourceFollowsReported = true) else profile,
+            reported = reusableReport,
+        )
+    }
+}
+
+internal data class LegacyDisplaySettings(val profile: VehicleDisplayProfile, val reported: Pair<Int, Int>?)
+
 object VehicleDisplayProfileStore {
     private const val PREFS = "qitou_display_profiles"
+    private const val LEGACY_SELECTION = "v2_legacy_original_selection"
+    private const val LEGACY_VEHICLE = "v2_legacy_original_vehicle"
 
-    fun load(context: Context): VehicleDisplayProfile {
-        val key = vehicleKey(context)
+    fun scope(context: Context): VehicleDisplayScope =
+        VehicleDisplayScope(InstrumentSelectionStore.load(context), MotoVehiclePrefs.load(context))
+
+    fun load(context: Context, scope: VehicleDisplayScope = scope(context)): VehicleDisplayProfile {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val key = scope.key
+        val legacy = legacySettings(context, prefs, scope)
+        val profile = if (prefs.contains("${key}_mode")) readProfile(prefs, key)
+            else legacy?.profile ?: VehicleDisplayProfile()
+        return scope.resolveSource(profile, readReportedCanvas(prefs, key) ?: legacy?.reported)
+    }
+
+    /** Capture the old active vehicle/selection before a user switches away on this build. */
+    @Synchronized
+    internal fun captureLegacySelection(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.contains(LEGACY_SELECTION)) return
+        prefs.edit()
+            .putString(LEGACY_SELECTION, InstrumentSelectionStore.load(context).storageValue)
+            .putString(LEGACY_VEHICLE, MotoVehiclePrefs.legacyDisplayIdentity(context))
+            .apply()
+    }
+
+    private fun legacySettings(context: Context, prefs: SharedPreferences, scope: VehicleDisplayScope): LegacyDisplaySettings? {
+        val key = scope.legacyKey
+        if (!prefs.contains("${key}_mode") && !prefs.contains("${key}_reported_width")) return null
+        captureLegacySelection(context)
+        val originalSelection = prefs.getString(LEGACY_SELECTION, null)
+            ?.takeIf { prefs.getString(LEGACY_VEHICLE, null) == key }
+            ?.let(InstrumentSelection::fromStorage)
+        return scope.migrateLegacy(
+            readProfile(prefs, key),
+            readReportedCanvas(prefs, key),
+            InstrumentSelectionStore.legacySourcePreset(context),
+            originalSelection,
+        )
+    }
+
+    private fun readProfile(prefs: SharedPreferences, key: String): VehicleDisplayProfile {
         return VehicleDisplayProfile(
             mode = DisplayScaleMode.fromStorage(
                 prefs.getString("${key}_mode", null),
@@ -131,8 +246,12 @@ object VehicleDisplayProfileStore {
         )
     }
 
-    fun save(context: Context, profile: VehicleDisplayProfile) {
-        val key = vehicleKey(context)
+    fun save(
+        context: Context,
+        profile: VehicleDisplayProfile,
+        scope: VehicleDisplayScope = scope(context),
+    ) {
+        val key = scope.key
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString("${key}_mode", profile.mode.storageValue)
@@ -148,9 +267,12 @@ object VehicleDisplayProfileStore {
             .apply()
     }
 
-    fun loadReportedCanvas(context: Context): Pair<Int, Int>? {
-        val key = vehicleKey(context)
+    fun loadReportedCanvas(context: Context, scope: VehicleDisplayScope = scope(context)): Pair<Int, Int>? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return readReportedCanvas(prefs, scope.key) ?: legacySettings(context, prefs, scope)?.reported
+    }
+
+    private fun readReportedCanvas(prefs: SharedPreferences, key: String): Pair<Int, Int>? {
         val width = prefs.getInt("${key}_reported_width", 0)
         val height = prefs.getInt("${key}_reported_height", 0)
         return (width to height).takeIf {
@@ -158,38 +280,21 @@ object VehicleDisplayProfileStore {
         }
     }
 
-    fun saveReportedCanvas(context: Context, width: Int, height: Int) {
-        if (width !in 240..1920 || height !in 240..1080) return
-        val key = vehicleKey(context)
+    fun recordReportedCanvas(
+        context: Context,
+        scope: VehicleDisplayScope,
+        width: Int,
+        height: Int,
+    ): CarlifeSourceResolution? {
+        if (width !in 240..1920 || height !in 240..1080) return null
+        val previous = load(context, scope)
+        val key = scope.key
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putInt("${key}_reported_width", width)
             .putInt("${key}_reported_height", height)
             .apply()
-    }
-
-    fun applyReportedCanvasToSource(context: Context, width: Int, height: Int): Boolean {
-        saveReportedCanvas(context, width, height)
-        val profile = load(context)
-        if (!profile.sourceFollowsReported) return false
-        val normalized = CarlifeSourceResolutions.normalize(width, height)
-        if (profile.sourceRequest == normalized) return false
-        save(
-            context,
-            profile.copy(
-                sourceWidth = normalized.width,
-                sourceHeight = normalized.height,
-                sourceFollowsReported = true,
-            ),
-        )
-        return true
-    }
-
-    private fun vehicleKey(context: Context): String {
-        val vehicle = MotoVehiclePrefs.load(context)
-        return vehicle?.mac?.takeIf(String::isNotBlank)
-            ?: vehicle?.sn?.takeIf(String::isNotBlank)
-            ?: vehicle?.ssid
-            ?: "__local__"
+        return scope.resolveSource(previous, width to height).sourceRequest
+            .takeIf { it != previous.sourceRequest }
     }
 }
